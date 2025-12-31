@@ -197,3 +197,117 @@ func CollectFullResponse(events []Event) (content string, imageURL string, messa
 	}
 	return
 }
+
+// CollectGeminiResponse 收集完整响应并转换为 Gemini 格式
+func CollectGeminiResponse(events []Event, promptLen int) *models.GeminiResponse {
+	content, imageURL, _ := CollectFullResponse(events)
+
+	var parts []models.GeminiPart
+
+	// 添加文本部分
+	if content != "" {
+		parts = append(parts, models.GeminiPart{Text: content})
+	}
+
+	// 添加图片部分（使用 file_data 格式，因为 YouMind 返回的是 URL）
+	if imageURL != "" {
+		parts = append(parts, models.GeminiPart{
+			FileData: &models.GeminiFileData{
+				MimeType: "image/png",
+				FileUri:  imageURL,
+			},
+		})
+	}
+
+	// 如果没有任何内容，添加空文本
+	if len(parts) == 0 {
+		parts = append(parts, models.GeminiPart{Text: ""})
+	}
+
+	contentLen := len(content)
+
+	return &models.GeminiResponse{
+		Candidates: []models.GeminiCandidate{{
+			Content: models.GeminiContent{
+				Role:  "model",
+				Parts: parts,
+			},
+			FinishReason: "STOP",
+			Index:        0,
+		}},
+		UsageMetadata: &models.GeminiUsage{
+			PromptTokenCount:     promptLen,
+			CandidatesTokenCount: contentLen,
+			TotalTokenCount:      promptLen + contentLen,
+		},
+	}
+}
+
+// ConvertToGeminiStream 将 YouMind 事件转换为 Gemini 流式格式
+func ConvertToGeminiStream(event *Event) *models.GeminiResponse {
+	// 处理文本追加
+	if event.Mode == "append_string" && event.TargetType == "CompletionBlock" && event.Path == "data" {
+		content, ok := event.Data.(string)
+		if !ok {
+			return nil
+		}
+		return &models.GeminiResponse{
+			Candidates: []models.GeminiCandidate{{
+				Content: models.GeminiContent{
+					Role:  "model",
+					Parts: []models.GeminiPart{{Text: content}},
+				},
+				Index: 0,
+			}},
+		}
+	}
+
+	// 处理图像生成结果
+	if event.Mode == "replace" && event.Path == "tool_result" {
+		dataMap, ok := event.Data.(map[string]interface{})
+		if !ok {
+			return nil
+		}
+		imageURLs, ok := dataMap["image_urls"].([]interface{})
+		if !ok || len(imageURLs) == 0 {
+			return nil
+		}
+		imageURL, ok := imageURLs[0].(string)
+		if !ok {
+			return nil
+		}
+		return &models.GeminiResponse{
+			Candidates: []models.GeminiCandidate{{
+				Content: models.GeminiContent{
+					Role: "model",
+					Parts: []models.GeminiPart{{
+						FileData: &models.GeminiFileData{
+							MimeType: "image/png",
+							FileUri:  imageURL,
+						},
+					}},
+				},
+				Index: 0,
+			}},
+		}
+	}
+
+	// 处理完成状态
+	if event.Mode == "replace" && event.TargetType == "Message" && event.Path == "status" {
+		if event.Data == "success" {
+			return &models.GeminiResponse{
+				Candidates: []models.GeminiCandidate{{
+					Content: models.GeminiContent{
+						Role:  "model",
+						Parts: []models.GeminiPart{{Text: ""}},
+					},
+					FinishReason: "STOP",
+					Index:        0,
+				}},
+			}
+		}
+	}
+
+	return nil
+}
+

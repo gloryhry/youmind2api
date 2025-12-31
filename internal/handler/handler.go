@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"time"
 
@@ -50,6 +51,11 @@ func (h *Handler) HandleRequest(ctx *fasthttp.RequestCtx) {
 		h.handleModels(ctx)
 	case path == "/v1/chat/completions" && string(ctx.Method()) == "POST":
 		h.handleChatCompletion(ctx)
+	// Gemini API 兼容端点
+	case strings.Contains(path, ":generateContent") && string(ctx.Method()) == "POST":
+		h.handleGeminiGenerateContent(ctx, false)
+	case strings.Contains(path, ":streamGenerateContent") && string(ctx.Method()) == "POST":
+		h.handleGeminiGenerateContent(ctx, true)
 	case path == "/health" && h.cfg.EnableHealthCheck:
 		h.handleHealth(ctx)
 	default:
@@ -269,8 +275,22 @@ func (h *Handler) handleNonStreamResponse(ctx *fasthttp.RequestCtx, resp *fastht
 	log.Println("✅ 请求处理完成")
 }
 
-// getAuthCookie 获取认证 Cookie
+// getAuthCookie 获取认证 Cookie (OpenAI 格式使用 Authorization: Bearer)
 func (h *Handler) getAuthCookie(ctx *fasthttp.RequestCtx) string {
+	auth := string(ctx.Request.Header.Peek("Authorization"))
+	if strings.HasPrefix(auth, "Bearer ") {
+		return strings.TrimPrefix(auth, "Bearer ")
+	}
+	return h.cfg.AuthCookie
+}
+
+// getGeminiApiKey 获取 Gemini API Key (Gemini 格式使用 x-goog-api-key)
+func (h *Handler) getGeminiApiKey(ctx *fasthttp.RequestCtx) string {
+	apiKey := string(ctx.Request.Header.Peek("x-goog-api-key"))
+	if apiKey != "" {
+		return apiKey
+	}
+	// 兼容 Authorization: Bearer 格式
 	auth := string(ctx.Request.Header.Peek("Authorization"))
 	if strings.HasPrefix(auth, "Bearer ") {
 		return strings.TrimPrefix(auth, "Bearer ")
@@ -287,3 +307,158 @@ func (h *Handler) sendError(ctx *fasthttp.RequestCtx, statusCode int, message st
 	}
 	json.NewEncoder(ctx).Encode(response)
 }
+
+// sendGeminiError 发送 Gemini 格式错误响应
+func (h *Handler) sendGeminiError(ctx *fasthttp.RequestCtx, statusCode int, message string) {
+	ctx.SetStatusCode(statusCode)
+	ctx.SetContentType("application/json")
+	response := models.GeminiErrorResponse{
+		Error: models.GeminiErrorDetail{
+			Code:    statusCode,
+			Message: message,
+			Status:  "INVALID_ARGUMENT",
+		},
+	}
+	json.NewEncoder(ctx).Encode(response)
+}
+
+// extractModelFromPath 从 Gemini API 路径中提取模型名
+// 路径格式: /v1beta/models/{model}:generateContent 或 /v1beta/models/{model}:streamGenerateContent
+func extractModelFromPath(path string) string {
+	re := regexp.MustCompile(`/models/([^/:]+)`)
+	matches := re.FindStringSubmatch(path)
+	if len(matches) > 1 {
+		return matches[1]
+	}
+	return ""
+}
+
+// handleGeminiGenerateContent 处理 Gemini API 请求
+func (h *Handler) handleGeminiGenerateContent(ctx *fasthttp.RequestCtx, isStream bool) {
+	log.Printf("🚀 开始处理 Gemini API 请求 (流式=%v)", isStream)
+
+	// 从路径提取模型
+	path := string(ctx.Path())
+	model := extractModelFromPath(path)
+	if model == "" {
+		model = "gpt-4o" // 默认模型
+	}
+	log.Printf("📝 Gemini 请求: 模型=%s, 流式=%v", model, isStream)
+
+	// 解析请求体
+	var req models.GeminiRequest
+	if err := json.Unmarshal(ctx.PostBody(), &req); err != nil {
+		h.sendGeminiError(ctx, fasthttp.StatusBadRequest, "无效的请求体")
+		return
+	}
+
+	// 提取文本内容
+	message := models.ExtractTextFromGeminiRequest(&req)
+	if message == "" {
+		h.sendGeminiError(ctx, fasthttp.StatusBadRequest, "请求内容不能为空")
+		return
+	}
+
+	// 验证模型
+	modelInfo, ok := models.GetModelInfo(model)
+	if !ok {
+		// 尝试使用默认模型
+		log.Printf("⚠️  模型 '%s' 不存在，使用默认模型 gpt-4o", model)
+		model = "gpt-4o"
+		modelInfo, _ = models.GetModelInfo(model)
+	}
+	log.Printf("🎯 模型类型: %s (%s)", modelInfo.Type, modelInfo.Title)
+
+	// 获取认证信息 (Gemini 使用 x-goog-api-key 头)
+	authCookie := h.getGeminiApiKey(ctx)
+	if authCookie == "" {
+		h.sendGeminiError(ctx, fasthttp.StatusUnauthorized, "缺少认证信息，请在 x-goog-api-key 头中提供 API Key")
+		return
+	}
+
+	// 获取 Board ID
+	boardID, err := h.youmind.GetFirstBoardID(authCookie)
+	if err != nil {
+		log.Printf("❌ 获取 Board ID 失败: %v", err)
+		h.sendGeminiError(ctx, fasthttp.StatusInternalServerError, "无法获取 Board ID")
+		return
+	}
+	log.Printf("📌 使用 Board ID: %s", boardID)
+
+	// 创建空白聊天
+	chatID, err := h.youmind.CreateEmptyChat(authCookie, boardID)
+	if err != nil {
+		log.Printf("❌ 创建对话失败: %v", err)
+		h.sendGeminiError(ctx, fasthttp.StatusInternalServerError, "创建对话失败")
+		return
+	}
+	log.Printf("✅ 创建成功，Chat ID: %s", chatID)
+
+	// 发送消息
+	resp, err := h.youmind.SendMessageStreaming(authCookie, boardID, chatID, message, model)
+	if err != nil {
+		log.Printf("❌ 发送消息失败: %v", err)
+		h.sendGeminiError(ctx, fasthttp.StatusInternalServerError, "发送消息失败")
+		return
+	}
+	defer fasthttp.ReleaseResponse(resp)
+
+	log.Println("✅ 消息发送成功，开始处理响应")
+
+	if isStream {
+		h.handleGeminiStreamResponse(ctx, resp, model)
+	} else {
+		h.handleGeminiNonStreamResponse(ctx, resp, model, message)
+	}
+}
+
+// handleGeminiStreamResponse 处理 Gemini 流式响应
+func (h *Handler) handleGeminiStreamResponse(ctx *fasthttp.RequestCtx, resp *fasthttp.Response, model string) {
+	log.Println("🌊 开始 Gemini 流式传输...")
+
+	ctx.SetContentType("text/event-stream")
+	ctx.Response.Header.Set("Cache-Control", "no-cache")
+	ctx.Response.Header.Set("Connection", "keep-alive")
+
+	parser := sse.NewParser(resp.Body())
+	events, err := parser.ParseAll()
+	if err != nil {
+		log.Printf("❌ SSE 解析错误: %v", err)
+	}
+
+	var buf bytes.Buffer
+	for _, event := range events {
+		geminiData := sse.ConvertToGeminiStream(&event)
+		if geminiData != nil {
+			geminiData.ModelVersion = model
+			data, _ := json.Marshal(geminiData)
+			buf.WriteString("data: ")
+			buf.Write(data)
+			buf.WriteString("\n\n")
+		}
+	}
+
+	ctx.Write(buf.Bytes())
+	log.Printf("✅ Gemini 流式响应完成，共处理 %d 个事件", len(events))
+}
+
+// handleGeminiNonStreamResponse 处理 Gemini 非流式响应
+func (h *Handler) handleGeminiNonStreamResponse(ctx *fasthttp.RequestCtx, resp *fasthttp.Response, model, userMessage string) {
+	log.Println("📦 收集 Gemini 完整响应...")
+
+	parser := sse.NewParser(resp.Body())
+	events, err := parser.ParseAll()
+	if err != nil {
+		log.Printf("⚠️  SSE 解析警告: %v", err)
+	}
+
+	response := sse.CollectGeminiResponse(events, len(userMessage))
+	response.ModelVersion = model
+
+	log.Printf("📊 Gemini 响应统计: %d 个候选项", len(response.Candidates))
+
+	ctx.SetContentType("application/json")
+	json.NewEncoder(ctx).Encode(response)
+	log.Println("✅ Gemini 请求处理完成")
+}
+

@@ -126,6 +126,57 @@ POST /v1/chat/completions
 GET /health
 ```
 
+### Gemini API 兼容端点
+
+#### 内容生成（非流式）
+```
+POST /v1beta/models/{model}:generateContent
+```
+
+请求体：
+```json
+{
+  "contents": [
+    {
+      "parts": [
+        { "text": "Hello!" }
+      ]
+    }
+  ]
+}
+```
+
+#### 内容生成（流式）
+```
+POST /v1beta/models/{model}:streamGenerateContent?alt=sse
+```
+
+#### 图片生成
+```
+POST /v1beta/models/gemini-2.5-flash-image-preview:generateContent
+```
+
+请求体：
+```json
+{
+  "contents": [
+    {
+      "parts": [
+        { "text": "Generate an image of a sunset" }
+      ]
+    }
+  ],
+  "generationConfig": {
+    "responseModalities": ["TEXT", "IMAGE"]
+  }
+}
+```
+
+> **注意**：
+> - Gemini API 认证使用 `x-goog-api-key` 头，传入 YouMind 认证 Cookie
+> - 图片生成响应使用 `file_data` 格式（包含 `file_uri`）返回图片 URL
+
+
 ## 使用示例
 
 ```bash
